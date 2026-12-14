@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from accounts import Account, Accounts
+from audit_log import CURRENT, audit_scope
 from cli_contract import Command, RequestError
 
 
@@ -26,6 +27,7 @@ LEGACY_OPERATOR = "legacy"
 UNKNOWN_STATE = ("unknown", "尚未检查云客服会话。")
 READY_STATE = ("ready", "云客服会话有效。")
 NO_DEFAULT = "请在会话管理中设置默认操作账号。"
+HTTP_TRACE_PREFIX = "KSM_HTTP_TRACE "
 
 
 class CliError(RequestError):
@@ -63,6 +65,35 @@ def cli_message(output):
     return "CLI 执行失败，请检查本机服务配置。"
 
 
+def audit_stderr(output, audit):
+    messages = []
+    for line in output.decode("utf-8", "replace").splitlines():
+        if not line.startswith(HTTP_TRACE_PREFIX):
+            messages.append(line)
+            continue
+        if audit is None or len(line) > 128_000:
+            continue
+        try:
+            item = json.loads(line[len(HTTP_TRACE_PREFIX):])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("response"), dict):
+            continue
+        response = item["response"]
+        status = response.get("http_status")
+        failure = (isinstance(status, int) and status >= 400 or bool(response.get("exception"))
+                   or response.get("business_failure") is True)
+        reason = None
+        if failure:
+            reason = response.get("network_error") or response.get("exception") or "上游返回业务错误。"
+            if isinstance(status, int) and status >= 400:
+                reason = f"上游返回 HTTP {status}。"
+        audit.event("http.outbound", failure=failure, method=item.get("method"), url=item.get("url"),
+                    parameters=item.get("parameters"), response=response, duration_ms=item.get("duration_ms"),
+                    result="failure" if failure else "success", reason=reason)
+    return "\n".join(messages)
+
+
 class Gateway:
     def __init__(self, package, data_dir, timeout=240):
         self.package = Path(package).expanduser().resolve()
@@ -84,8 +115,8 @@ class Gateway:
         return [sys.executable, "-I", "-u", str(self.package), *flags, *command.args]
 
     @staticmethod
-    def _env(directory):
-        return {**os.environ, "KD_KSM_STATE_DIR": str(directory)}
+    def _env(directory, *, trace=False):
+        return {**os.environ, "KD_KSM_STATE_DIR": str(directory), "KD_KSM_HTTP_TRACE": "1" if trace else "0"}
 
     def _version(self):
         version = self._startup_read("--version")
@@ -187,14 +218,23 @@ class Gateway:
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
         try:
-            process.communicate(timeout=3)
+            return process.communicate(timeout=3)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.communicate()
+            return process.communicate()
 
     def _run(self, command, directory, *, scan=None, expect_json=True, deadline=None):
         began = time.monotonic()
         trace = {"command": command.display(), "exit_code": None, "duration_ms": 0}
+        audit = CURRENT.get()
+        if audit:
+            audit.context["cli_command"] = command.args[0]
+            if command.args[0] == "options":
+                audit.context["cli_option"] = command.args[1]
+            else:
+                audit.context.pop("cli_option", None)
+        stderr = b""
+        messages = ""
         if self.version is None:
             raise CliError("CLI 不可用，请检查 KSM_CLI_PATH。", 503, trace)
         if deadline is None:
@@ -203,7 +243,8 @@ class Gateway:
             raise CliError("CLI 操作超时，请检查网络后再试。", 504, trace)
         data = command.stdin.encode("utf-8") if command.stdin is not None else None
         try:
-            with subprocess.Popen(self._argv(command, scanning=scan is not None), env=self._env(directory),
+            with subprocess.Popen(self._argv(command, scanning=scan is not None),
+                                  env=self._env(directory, trace=audit is not None and audit.writer is not None),
                                   cwd=self.package.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
                 while True:
@@ -213,10 +254,10 @@ class Gateway:
                     except subprocess.TimeoutExpired:
                         data = None
                         if scan and scan.cancel.is_set():
-                            self._interrupt(process)
+                            _, stderr = self._interrupt(process)
                             raise CliError("已取消扫码。", 409, trace)
                         if time.monotonic() >= deadline:
-                            self._interrupt(process)
+                            _, stderr = self._interrupt(process)
                             if "--apply" in command.args:
                                 raise CliError("提交结果未确认，请先查询原工单状态。", 504, trace)
                             raise CliError("CLI 操作超时，请检查网络后再试。", 504, trace)
@@ -225,9 +266,10 @@ class Gateway:
             raise CliError("无法启动或读取 CLI 子进程。", 503, trace) from exc
         finally:
             trace["duration_ms"] = round((time.monotonic() - began) * 1000)
+            messages = audit_stderr(stderr, audit)
 
         if trace["exit_code"] != 0:
-            message = cli_message(stderr.decode("utf-8", "replace"))
+            message = cli_message(messages)
             raise CliError(message, 401 if STATUS_NOT_LOGGED_IN in message else 422, trace)
 
         output = stdout.decode("utf-8", "replace").strip()
@@ -245,6 +287,9 @@ class Gateway:
         return trace, result
 
     def _call(self, account, command, *, expect_json=True, deadline=None):
+        audit = CURRENT.get()
+        if audit:
+            audit.select(account)
         try:
             trace, result = self._run(command, self.accounts.session_dir(account), expect_json=expect_json, deadline=deadline)
         except CliError as exc:
@@ -295,6 +340,9 @@ class Gateway:
                 if exc.status != 401:
                     self._set_session(account, "error", str(exc))
                 trace = exc.trace
+                audit = CURRENT.get()
+                if audit:
+                    audit.business_failure = str(exc)
         return {**self.status(owner), "trace": trace}
 
     def start_login(self, owner=None):
@@ -304,42 +352,51 @@ class Gateway:
                 cutoff = time.monotonic() - 600
                 self.scans = {key: item for key, item in self.scans.items() if item.finished_at >= cutoff or item.phase == "scanning"}
                 scan = Scan(Path(tempfile.mkdtemp(prefix="scan-", dir=self.state_dir)))
-                worker = threading.Thread(target=self._finish_login, args=(scan,), daemon=True)
+                audit = CURRENT.get()
+                worker_audit = audit.fork("扫码授权结果") if audit and audit.writer else None
+                worker = threading.Thread(target=self._finish_login, args=(scan, worker_audit), daemon=True)
                 scan.thread = worker
                 self.scans[owner] = scan
                 worker.start()
         return self.status(owner)
 
-    def _finish_login(self, scan):
-        account = None
-        message = "无法保存云客服授权。"
-        try:
-            _, result = self._run(Command(("login", "--json")), scan.directory, scan=scan)
-            with self.slot:
-                if not scan.cancel.is_set():
-                    if self.accounts.legacy_mode and (self.state_dir / "session.cookies").is_file():
-                        try:
-                            self._check_account(None)
-                        except CliError:
-                            pass
+    def _finish_login(self, scan, audit=None):
+        with audit_scope(audit):
+            account = None
+            message = "无法保存云客服授权。"
+            try:
+                _, result = self._run(Command(("login", "--json")), scan.directory, scan=scan)
+                with self.slot:
                     if not scan.cancel.is_set():
-                        account = self._register(result.get("account"), scan.directory)
-                        if account is None:
-                            message = "未能核对扫码人的云之家姓名或账号，请重新扫码。"
-        except CliError as exc:
-            message = str(exc)
-        except OSError:
-            pass
-        finally:
-            shutil.rmtree(scan.directory, ignore_errors=True)
-            with self.lock:
+                        if self.accounts.legacy_mode and (self.state_dir / "session.cookies").is_file():
+                            try:
+                                self._check_account(None)
+                            except CliError:
+                                pass
+                        if not scan.cancel.is_set():
+                            account = self._register(result.get("account"), scan.directory)
+                            if account is None:
+                                message = "未能核对扫码人的云之家姓名或账号，请重新扫码。"
+            except CliError as exc:
+                message = str(exc)
+            except OSError:
+                pass
+            finally:
+                shutil.rmtree(scan.directory, ignore_errors=True)
+                with self.lock:
+                    if account:
+                        scan.phase, scan.message, scan.operator_id = "ready", f"已授权 {account.name}。", account.id
+                    elif scan.cancel.is_set():
+                        scan.phase, scan.message = "cancelled", "已取消扫码。"
+                    else:
+                        scan.phase, scan.message = "error", message
+                    scan.finished_at = time.monotonic()
+            if audit:
                 if account:
-                    scan.phase, scan.message, scan.operator_id = "ready", f"已授权 {account.name}。", account.id
-                elif scan.cancel.is_set():
-                    scan.phase, scan.message = "cancelled", "已取消扫码。"
-                else:
-                    scan.phase, scan.message = "error", message
-                scan.finished_at = time.monotonic()
+                    audit.select(account)
+                phase = scan.phase
+                audit.event("scan.end", failure=phase == "error", result=phase,
+                            reason=scan.message if phase != "ready" else None)
 
     def stop_login(self, owner=None):
         with self.lock:
@@ -360,6 +417,9 @@ class Gateway:
     def logout(self, operator_id="", *, owner=None):
         with self._operation():
             account = self._selected(operator_id)
+            audit = CURRENT.get()
+            if audit:
+                audit.select(account)
             self._run(Command(("logout",)), self.accounts.session_dir(account), expect_json=False)
             self._set_session(account, "signed-out", "已退出原有云客服会话。")
             if account:
@@ -428,6 +488,9 @@ class Gateway:
                 account = matches[0] if matches else self.accounts.items.get(self.accounts.default_id)
             if account is None:
                 raise RequestError(NO_DEFAULT, 409)
+            audit = CURRENT.get()
+            if audit:
+                audit.select(account, used_default=not matches)
             try:
                 yield account, {"operator_name": account.name, "used_default": not matches}
             except CliError as exc:

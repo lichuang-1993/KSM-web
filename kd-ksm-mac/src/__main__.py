@@ -14,7 +14,7 @@ from ksm_options import OPTION_KINDS, query_options
 from ksm_tickets import AUTO_TRANSFER_VIEW, TRANSFER_VIEWS, VIEWS, WORK_VIEWS, list_tickets, show_ticket
 
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 
 def positive_page(value):

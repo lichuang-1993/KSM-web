@@ -10,6 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from audit_log import CURRENT
 from cli_contract import RequestError
 
 
@@ -36,23 +37,42 @@ class WebAccess:
                 or not isinstance(password, str) or not 1 <= len(password) <= 256):
             raise RequestError("请填写有效的工作台账号和密码。", 400)
         connection = HTTPConnection("127.0.0.1", self.kbc_port, timeout=5)
+        audit = CURRENT.get()
+        started = time.monotonic()
+        status = None
+        reason = None
+        exception = None
+        verified = False
         try:
             body = json.dumps({"username": username, "password": password}).encode()
             connection.request("POST", "/api/access", body, {"Content-Type": "application/json", "Origin": self.origin})
             response = connection.getresponse()
             status = response.status
             result = json.loads(response.read(4096)) if status == 200 else None
-        except (OSError, ValueError, HTTPException):
-            raise RequestError("暂时无法核验工作台账号，请稍后再试。", 503) from None
+            if status == 401:
+                raise RequestError("工作台账号或密码不正确。", 401)
+            if status == 429:
+                raise RequestError("登录尝试次数过多，请稍后再试。", 429)
+            verified = isinstance(result, dict) and result.get("ok") is True
+            if not verified:
+                raise RequestError("暂时无法核验工作台账号，请稍后再试。", 503)
+        except RequestError as exc:
+            reason = str(exc)
+            raise
+        except (OSError, ValueError, HTTPException) as exc:
+            exception = type(exc).__name__
+            reason = "暂时无法核验工作台账号，请稍后再试。"
+            raise RequestError(reason, 503) from None
         finally:
             connection.close()
-        if status == 401:
-            raise RequestError("工作台账号或密码不正确。", 401)
-        if status == 429:
-            raise RequestError("登录尝试次数过多，请稍后再试。", 429)
-        if isinstance(result, dict) and result.get("ok") is True:
-            return
-        raise RequestError("暂时无法核验工作台账号，请稍后再试。", 503)
+            if audit:
+                result = {"http_status": status, "verified": verified}
+                if exception:
+                    result["exception"] = exception
+                audit.event("http.outbound", failure=not verified, url=f"http://127.0.0.1:{self.kbc_port}/api/access",
+                            method="POST", parameters={"username": username}, response=result,
+                            reason=reason, result="success" if verified else "failure",
+                            duration_ms=round((time.monotonic() - started) * 1000))
 
     def _cookie(self, token, age):
         return f"{COOKIE}={token}; Path={self.base_path}; Max-Age={age}; Secure; HttpOnly; SameSite=Strict"
@@ -63,10 +83,10 @@ class WebAccess:
         key = hashlib.sha256(token.encode("ascii")).hexdigest()
         with self.lock:
             now = time.monotonic()
-            self.sessions = {ident: until for ident, until in self.sessions.items() if until > now}
+            self.sessions = {ident: value for ident, value in self.sessions.items() if value[0] > now}
             if len(self.sessions) >= 64:
                 del self.sessions[next(iter(self.sessions))]
-            self.sessions[key] = now + SESSION_SECONDS
+            self.sessions[key] = (now + SESSION_SECONDS, username)
         return self._cookie(token, SESSION_SECONDS)
 
     def session(self, raw):
@@ -80,7 +100,13 @@ class WebAccess:
             return None
         key = hashlib.sha256(item.value.encode("ascii")).hexdigest()
         with self.lock:
-            return key if self.sessions.get(key, 0) > time.monotonic() else None
+            session = self.sessions.get(key)
+            return key if session and session[0] > time.monotonic() else None
+
+    def session_user(self, key):
+        with self.lock:
+            session = self.sessions.get(key)
+            return session[1] if session and session[0] > time.monotonic() else None
 
     def logout(self, session):
         with self.lock:

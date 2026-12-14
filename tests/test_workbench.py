@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app import EXTERNAL_TRANSFER, EXTERNAL_TRANSFER_OPTIONS, WorkbenchServer, load_external_token
+from audit_log import AuditLog, LOCAL_TIME
 from cli_contract import RequestError, read_command, write_command
 from gateway import Gateway
 from web_access import WebAccess
@@ -46,6 +48,21 @@ def wait_for_scan(gateway, owner=None):
 
 
 class CommandsTest(unittest.TestCase):
+    def test_audit_rotates_by_day_and_keeps_files_private(self):
+        at = datetime(2026, 12, 14, 23, 59, tzinfo=LOCAL_TIME)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "log"
+            audit = AuditLog(base, clock=lambda: at)
+            audit.append({"event": "before-midnight"})
+            at += timedelta(minutes=2)
+            audit.append({"event": "after-midnight"}, failure=True)
+            self.assertEqual((base / "2026-12-14/error.log").read_text(), "")
+            line = json.loads((base / "2026-12-15/error.log").read_text())
+            self.assertEqual((line["event"], line["level"]), ("after-midnight", "ERROR"))
+            self.assertEqual((base / "2026-12-15/info.log").read_text(), (base / "2026-12-15/error.log").read_text())
+            self.assertEqual((base / "2026-12-15").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((base / "2026-12-15/error.log").stat().st_mode & 0o777, 0o600)
+
     def test_external_token_loads_only_from_private_config(self):
         with tempfile.TemporaryDirectory() as directory:
             filename = Path(directory) / ".env"
@@ -347,6 +364,56 @@ class PublicWorkbenchTest(unittest.TestCase):
     def log_in(self):
         _, headers = self.call("/api/web/login", self.login)
         return headers["Set-Cookie"]
+
+    def test_audit_correlates_users_external_parameters_replies_and_failures(self):
+        audit_dir = self.gateway.state_dir.parent / "log"
+        self.server.audit_log = AuditLog(audit_dir)
+        self.server.external_token = EXTERNAL_TOKEN
+        write_profile(self.gateway.state_dir, "audit-fixture", "授权测试员")
+        self.gateway.check()
+        cookie = self.log_in().split(";", 1)[0]
+        _, page = self.call("/api/meta", cookie=cookie)
+        auth = f"Bearer {EXTERNAL_TOKEN}"
+        params = {**TRANSFER, "operator_name": "未登记"}
+        result, headers = self.call(EXTERNAL_TRANSFER, params, authorization=auth, machine=True)
+        self.assertTrue(json.loads(result)["result"]["submitted"])
+        with self.assertRaises(HTTPError) as bad_request:
+            self.call(EXTERNAL_TRANSFER, {**params, "badField": "fixture-unknown-secret"},
+                      authorization=auth, machine=True)
+        with self.assertRaises(HTTPError) as unauthorized:
+            self.call(EXTERNAL_TRANSFER, params, authorization="Bearer fixture-invalid-token", machine=True)
+        paths = {path.name: path for path in audit_dir.glob("*/*.log")}
+        stop = time.monotonic() + 2
+        while True:
+            info = paths["info.log"].read_text()
+            errors = paths["error.log"].read_text()
+            if unauthorized.exception.headers["X-Request-ID"] in errors:
+                break
+            if time.monotonic() >= stop:
+                self.fail("工作台未写入请求审计")
+            time.sleep(0.02)
+        records = [json.loads(line) for line in info.splitlines()]
+        records_for = lambda response: [record for record in records if record["request_id"] == response["X-Request-ID"]]
+        browser = records_for(page)
+        self.assertEqual([row["user"] for row in browser], ["fixture-admin", "fixture-admin"])
+        self.assertEqual([row["event"] for row in browser], ["request.start", "request.end"])
+        start, upstream, end = records_for(headers)
+        self.assertEqual((start["user"], end["operator"], end["used_default"]), ("未登记", "授权测试员", True))
+        self.assertEqual(end["parameters"]["number"], TRANSFER["number"])
+        self.assertEqual(upstream["url"], "https://ksm.example.com/ccsp/module-change")
+        self.assertEqual(upstream["response"]["body"]["accepted"], True)
+        self.assertEqual(end["response"]["result"]["submitted"], True)
+        failure_records = {row["request_id"]: row for row in map(json.loads, errors.splitlines())}
+        invalid = failure_records[bad_request.exception.headers["X-Request-ID"]]
+        self.assertEqual((invalid["http_status"], invalid["reason"]), (400, "请求包含不支持的字段"))
+        self.assertEqual(invalid["parameters"]["_unknown_fields"], ["badField"])
+        unauthenticated = failure_records[unauthorized.exception.headers["X-Request-ID"]]
+        self.assertEqual((unauthenticated["http_status"], unauthenticated["parameters"]), (401, {}))
+        kbc = next(row for row in records if row["event"] == "http.outbound" and row["url"].endswith("/api/access"))
+        self.assertEqual((kbc["user"], kbc["response"]["verified"]), ("fixture-admin", True))
+        for private_value in (EXTERNAL_TOKEN, self.login["password"], cookie, "fixture-unknown-secret",
+                          "fixture-pipe-secret", "fixture-pipe-cookie", "fixture-invalid-token"):
+            self.assertNotIn(private_value, info + errors)
 
     def test_public_entry_requires_ksm_session_and_delegates_login_to_kbc(self):
         page, _ = self.call("/")

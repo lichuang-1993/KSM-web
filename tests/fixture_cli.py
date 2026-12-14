@@ -113,6 +113,15 @@ def main():
     transfer_number = parsed.number if mode == "options" and parsed.target == "transfer-product" else (
         parsed.target if mode in ("transfer", "transfer-defaults") else None
     )
+    if mode == "transfer" and os.environ.get("KD_KSM_HTTP_TRACE") == "1":
+        event = {
+            "url": "https://ksm.example.com/ccsp/module-change",
+            "method": "POST",
+            "parameters": {"number": transfer_number, "Cookie": "fixture-pipe-cookie"},
+            "response": {"http_status": 200, "body": {"accepted": True, "accessToken": "fixture-pipe-secret"}},
+            "duration_ms": 12,
+        }
+        print("KSM_HTTP_TRACE " + json.dumps(event), file=sys.stderr)
     if transfer_number == "R00000000-0568":
         if parsed.view not in ("auto", "handled"):
             print("当前视图未找到这个工单编号，请核对编号或切换视图。", file=sys.stderr)

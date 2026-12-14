@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import yzj_web_auth as cloud
+from ksm_http_audit import trace_opener
 
 
 APP_ID = "500031785"
@@ -123,7 +124,8 @@ class KsmSession:
         self.workspace = self._opener(KSM_HOSTS)
 
     def _opener(self, hosts):
-        return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), HttpsRedirect(hosts))
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), HttpsRedirect(hosts))
+        return trace_opener(opener)
 
     @contextmanager
     def locked(self):

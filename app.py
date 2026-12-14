@@ -11,8 +11,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from audit_log import AuditLog, RequestAudit, audit_scope
 from cli_contract import (
-    FEEDBACK_VIEWS, FIELDS, OPTIONS, VIEWS, WORK_VIEWS, RequestError, checked_keys, read_command, text,
+    CREATE_FIELDS, FEEDBACK_VIEWS, FIELDS, OPTIONS, VIEWS, WORK_VIEWS, RequestError, checked_keys, read_command, text,
     transfer_option_query, write_command,
 )
 from gateway import CliError, Gateway
@@ -32,6 +33,35 @@ EXTERNAL_TRANSFER = "/api/external/module-change"
 EXTERNAL_TRANSFER_OPTIONS = EXTERNAL_TRANSFER + "/options"
 EXTERNAL_PATHS = {EXTERNAL_TRANSFER, EXTERNAL_TRANSFER_OPTIONS}
 TOKEN_KEY = "KSM_WEB_EXTERNAL_TOKEN"
+OPERATIONS = {
+    "/": "打开工作台", "/app.js": "读取页面资源", "/login.js": "读取登录页面资源",
+    "/styles.css": "读取页面样式", "/api/health": "健康检查", "/api/meta": "读取页面配置",
+    "/api/session": "读取授权状态", "/api/session/qr": "读取扫码二维码",
+    "/api/web/login": "网页登录", "/api/web/logout": "网页退出",
+    "/api/session/login": "开始扫码授权", "/api/session/cancel": "取消扫码授权",
+    "/api/session/check": "检查云客服授权", "/api/session/logout": "移除云客服授权",
+    "/api/session/default": "设置默认操作账号", "/api/cli": "查询工单或选项",
+    "/api/preview": "预览工单操作", "/api/apply": "提交工单操作",
+    EXTERNAL_TRANSFER: "外部模块转移", EXTERNAL_TRANSFER_OPTIONS: "外部模块转移选项查询",
+}
+LOG_FIELDS = set(FIELDS) | CREATE_FIELDS | {
+    "action", "all", "apply", "claim", "command", "kind", "page", "password", "preview_id",
+    "problem_detail", "search", "username", "values",
+}
+
+
+def request_parameters(values):
+    selected = {key: value for key, value in values.items() if key in LOG_FIELDS}
+    unknown = sorted(values.keys() - LOG_FIELDS)
+    if unknown:
+        selected["_unknown_fields"] = unknown[:25]
+    if isinstance(selected.get("values"), dict):
+        nested = selected["values"]
+        selected["values"] = {key: value for key, value in nested.items() if key in LOG_FIELDS and key != "values"}
+        nested_unknown = sorted(nested.keys() - selected["values"].keys())
+        if nested_unknown:
+            selected["values"]["_unknown_fields"] = nested_unknown[:25]
+    return selected
 
 
 def load_external_token(filename):
@@ -58,11 +88,12 @@ class WorkbenchServer(ThreadingHTTPServer):
     # 关闭时等正在处理的 HTTP 请求完成。
     daemon_threads = False
 
-    def __init__(self, port, gateway, access=None, *, external_token=""):
+    def __init__(self, port, gateway, access=None, *, external_token="", audit=None):
         super().__init__(("127.0.0.1", port), WorkbenchHandler)
         self.gateway = gateway
         self.access = access
         self.external_token = external_token
+        self.audit_log = audit
         self.local_hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
         if self.server_port == 80:
             self.local_hosts.update(("127.0.0.1", "localhost"))
@@ -86,46 +117,82 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def _handle(self, post):
         try:
             path = urlsplit(self.path).path
-            self._check_origin(post, path)
-            if path in EXTERNAL_PATHS:
-                return self._external_request(path, post)
-            access = self.server.access
-            owner = access.session(self.headers.get("Cookie")) if access else None
-            if not post and path in ASSETS:
-                filename, media_type = ASSETS[path]
-                if path == "/" and access and not owner:
-                    filename = "login.html"
-                return self._bytes(200, (PUBLIC / filename).read_bytes(), media_type)
-            if access and (post or path != "/api/health"):
-                if post and path == "/api/web/login":
-                    values = self._json_body()
-                    checked_keys(values, ("username", "password"))
-                    cookie = access.login(values.get("username"), values.get("password"))
-                    return self._json(200, {"ok": True}, cookie)
-                if not owner:
-                    return self._json(401, {"error": "请先登录工作台。", "web_login_required": True})
-                if post and path == "/api/web/logout":
-                    checked_keys(self._json_body(), ())
-                    self.server.gateway.stop_login(owner)
-                    return self._json(200, {"ok": True}, access.logout(owner))
-            if not post and path == "/api/session/qr":
-                image = self.server.gateway.qr(owner)
-                if image is None:
-                    raise RequestError("当前没有可用的登录二维码。", 404)
-                return self._bytes(200, image, "image/png")
-            data = self._json_body() if post else None
-            self._json(200, self._route(path, post, data, owner))
-        except CliError as exc:
-            error = {"error": str(exc)}
-            if path not in EXTERNAL_PATHS:
-                error["trace"] = exc.trace
-            self._json(exc.status, error)
-        except RequestError as exc:
-            self._json(exc.status, {"error": str(exc)})
-        except (ConnectionError, TimeoutError):
-            pass
-        except (OSError, ValueError):
-            self._json(500, {"error": "工作台无法完成请求。"})
+        except ValueError:
+            path = ""
+        access = self.server.access
+        external = path in EXTERNAL_PATHS
+        owner = access.session(self.headers.get("Cookie")) if access and not external else None
+        user = "外部调用" if external else "本机用户"
+        if access and not external:
+            user = access.session_user(owner) or "匿名"
+        origin = access.origin + access.base_path if access else f"http://127.0.0.1:{self.server.server_port}/"
+        route = path.lstrip("/") if path in OPERATIONS else "[未知路由]"
+        self.audit = RequestAudit(self.server.audit_log, OPERATIONS.get(path, "未识别请求"),
+                                  self.command, origin + route, user, external=external,
+                                  hidden=(self.server.external_token,))
+        self.audit_status = None
+        self.audit_payload = {}
+        transfer_error = None
+        exception = None
+        with audit_scope(self.audit):
+            try:
+                if not path:
+                    raise RequestError("请求地址格式无效。")
+                self._check_origin(post, path)
+                self._dispatch(path, post, access, owner)
+            except CliError as exc:
+                error = {"error": str(exc)}
+                if not external:
+                    error["trace"] = exc.trace
+                self._json(exc.status, error)
+            except RequestError as exc:
+                self._json(exc.status, {"error": str(exc)})
+            except (ConnectionError, TimeoutError) as exc:
+                transfer_error = "客户端连接中断或响应传输超时。"
+                exception = type(exc).__name__
+            except Exception as exc:
+                exception = type(exc).__name__
+                self._json(500, {"error": "工作台无法完成请求。"})
+            finally:
+                self.audit.finish(self.audit_status or (499 if transfer_error else 500), self.audit_payload,
+                                  error=transfer_error, exception=exception)
+
+    def _dispatch(self, path, post, access, owner):
+        if path in EXTERNAL_PATHS:
+            return self._external_request(path, post)
+        if not post and path in ASSETS:
+            self.audit.begin()
+            filename, media_type = ASSETS[path]
+            if path == "/" and access and not owner:
+                filename = "login.html"
+            return self._bytes(200, (PUBLIC / filename).read_bytes(), media_type)
+        if access and (post or path != "/api/health"):
+            if post and path == "/api/web/login":
+                values = self._json_body()
+                checked_keys(values, ("username", "password"))
+                if isinstance(values.get("username"), str):
+                    self.audit.user = values["username"]
+                if isinstance(values.get("password"), str):
+                    self.audit.hidden += (values["password"],)
+                self.audit.begin()
+                cookie = access.login(values.get("username"), values.get("password"))
+                return self._json(200, {"ok": True}, cookie)
+            if not owner:
+                return self._json(401, {"error": "请先登录工作台。", "web_login_required": True})
+            if post and path == "/api/web/logout":
+                checked_keys(self._json_body(), ())
+                self.audit.begin()
+                self.server.gateway.stop_login(owner)
+                return self._json(200, {"ok": True}, access.logout(owner))
+        if not post and path == "/api/session/qr":
+            self.audit.begin()
+            image = self.server.gateway.qr(owner)
+            if image is None:
+                raise RequestError("当前没有可用的登录二维码。", 404)
+            return self._bytes(200, image, "image/png")
+        data = self._json_body() if post else None
+        self.audit.begin()
+        self._json(200, self._route(path, post, data, owner))
 
     def _check_origin(self, post, path):
         host = self.headers.get("Host")
@@ -154,6 +221,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         operator_name = text(values, "operator_name", required=True)
         if len(operator_name) > 120:
             raise RequestError("操作人姓名长度有误。")
+        self.audit.user = operator_name
+        self.audit.context["requested_operator"] = operator_name
+        self.audit.begin()
         del values["operator_name"]
         gateway = self.server.gateway
         if path == EXTERNAL_TRANSFER_OPTIONS:
@@ -164,12 +234,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         return self._json(200, result)
 
     def _json_body(self):
+        self.audit.context["content_type"] = self.headers.get_content_type()
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
             raise RequestError("请求须使用 JSON。", 415)
         try:
             size = int(self.headers.get("Content-Length", ""))
         except ValueError as exc:
             raise RequestError("请求长度无效。") from exc
+        self.audit.context["content_length"] = size
         if not 1 <= size <= MAX_BODY:
             raise RequestError("请求内容为空或超过大小限制。", 413)
         try:
@@ -178,6 +250,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             raise RequestError("请求内容不是有效的 JSON。") from exc
         if not isinstance(body, dict):
             raise RequestError("请求内容应为 JSON 对象。")
+        self.audit.parameters = request_parameters(body)
         return body
 
     def _route(self, path, post, data, owner):
@@ -215,11 +288,14 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         raise RequestError("页面或接口不存在。", 404)
 
     def _json(self, status, payload, cookie=None, *, allow=None):
+        self.audit_payload = payload
         self._bytes(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                     "application/json; charset=utf-8", cookie, allow=allow)
 
     def _bytes(self, status, data, media_type, cookie=None, *, allow=None):
+        self.audit_status = status
         self.send_response(status)
+        self.send_header("X-Request-ID", self.audit.request_id)
         self.send_header("Content-Type", media_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -262,8 +338,13 @@ def main():
     def stop(_signum, _frame):
         raise KeyboardInterrupt
 
+    try:
+        audit = AuditLog(ROOT / "log")
+    except OSError as exc:
+        raise SystemExit("无法初始化工作台 log 目录，请检查目录及文件权限。") from exc
+
     signal.signal(signal.SIGTERM, stop)
-    with WorkbenchServer(port, gateway, access, external_token=external_token) as server:
+    with WorkbenchServer(port, gateway, access, external_token=external_token, audit=audit) as server:
         print(f"云客服工作台 {public_url or f'http://127.0.0.1:{port}/'}", flush=True)
         try:
             server.serve_forever()

@@ -1,7 +1,10 @@
 import json
 import sys
 import unittest
-from io import BytesIO
+from email.message import Message
+from io import BytesIO, StringIO
+from urllib.error import HTTPError
+from urllib.request import Request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,6 +17,7 @@ import ksm_actions as actions
 import ksm_auth as auth
 from ksm_contract import FORM_RULES, check_required, close_classification_required, product_mode
 from ksm_forms import KsmForm
+from ksm_http_audit import TRACE_PREFIX, TracedOpener
 import ksm_options as options
 import ksm_tickets as tickets
 
@@ -23,6 +27,56 @@ TICKET = {"number": NUMBER, "ticket_id": "row-1", "module": "原模块", "subjec
 
 
 class AccessTests(unittest.TestCase):
+    def test_upstream_audit_keeps_business_payload_and_masks_credentials(self):
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        address = "https://ksm.kingdee.com/ccsp/module-change"
+        reply = BytesIO(b'{"submitted":true,"token":"fixture-upstream-token","status":"updated"}')
+        reply.headers = headers
+        reply.geturl = lambda: address
+        reply.getcode = lambda: 200
+        opener = TracedOpener(Mock())
+        opener.opener.open.return_value = reply
+        request = Request(address + "?ticket=fixture-sso&versionId=version-1",
+                          data=b"module=module-1&password=fixture-private-password")
+        with patch("sys.stderr", new_callable=StringIO) as logs:
+            with opener.open(request, timeout=2) as result:
+                self.assertIn(b'"submitted":true', result.read())
+        event = json.loads(logs.getvalue().removeprefix(TRACE_PREFIX))
+        self.assertEqual((event["url"], event["method"]), (address, "POST"))
+        self.assertEqual(event["parameters"]["query"]["versionId"], "version-1")
+        self.assertEqual(event["parameters"]["form"]["module"], "module-1")
+        self.assertTrue(event["response"]["body"]["submitted"])
+        for value in ("fixture-sso", "fixture-private-password", "fixture-upstream-token"):
+            self.assertNotIn(value, logs.getvalue())
+
+    def test_upstream_http_failure_logs_status_and_masks_qr_address(self):
+        address = "https://yunzhijia.com/image/erloginpic/fixture-private-qr"
+        failed = HTTPError(address, 403, "Forbidden", None, None)
+        opener = TracedOpener(Mock())
+        opener.opener.open.side_effect = failed
+        with patch("sys.stderr", new_callable=StringIO) as logs, self.assertRaises(HTTPError) as raised:
+            opener.open(Request(address), timeout=2)
+        self.assertIs(raised.exception, failed)
+        self.assertNotIn("fixture-private-qr", logs.getvalue())
+        event = json.loads(logs.getvalue().removeprefix(TRACE_PREFIX))
+        self.assertEqual(event["response"]["http_status"], 403)
+
+    def test_upstream_small_json_error_keeps_reason_and_masks_token(self):
+        address = "https://ksm.kingdee.com/ccsp/module-change;jsessionid=fixture-session-id"
+        headers = Message()
+        raw = b'{"error":"bad field","token":"fixture-error-token"}'
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(raw))
+        opener = TracedOpener(Mock())
+        opener.opener.open.side_effect = HTTPError(address, 422, "Unprocessable Entity", headers, BytesIO(raw))
+        with patch("sys.stderr", new_callable=StringIO) as logs, self.assertRaises(HTTPError):
+            opener.open(Request(address), timeout=2)
+        event = json.loads(logs.getvalue().removeprefix(TRACE_PREFIX))
+        self.assertEqual(event["response"]["body"]["error"], "bad field")
+        self.assertNotIn("fixture-session-id", logs.getvalue())
+        self.assertNotIn("fixture-error-token", logs.getvalue())
+
     def test_profile_uses_person_id_and_name_when_other_keys_end_in_the_same_text(self):
         session = auth.KsmSession(open_qr=False)
         session.jar = [SimpleNamespace(domain=".yunzhijia.com")]
