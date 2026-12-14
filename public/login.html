@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录云客服工单工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./login.js"></script>
+</head>
+<body class="login-page">
+  <main class="panel login-card" aria-labelledby="login-title">
+    <span class="brand-mark" aria-hidden="true">K</span>
+    <h1 id="login-title">云客服工单工作台</h1>
+    <p class="subtle">使用 KBC 工作台账号登录。</p>
+    <form id="web-login" method="post" action="./api/web/login">
+      <fieldset disabled>
+        <label class="field">账号<input name="username" autocomplete="username" maxlength="64" required></label>
+        <label class="field">密码<input type="password" name="password" autocomplete="current-password" maxlength="256" required></label>
+        <button class="button button-primary" type="submit">登录工作台</button>
+      </fieldset>
+      <p class="notice" data-tone="error" role="alert" id="login-error" hidden></p>
+    </form>
+  </main>
+</body>
+</html>

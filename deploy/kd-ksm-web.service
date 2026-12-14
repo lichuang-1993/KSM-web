@@ -1,0 +1,25 @@
+[Unit]
+Description=KSM customer ticket workbench
+Wants=network-online.target
+After=network-online.target kd-kbc-web.service
+
+[Service]
+Type=simple
+User=ksmweb
+WorkingDirectory=/opt/ksm-web
+Environment=KSM_WEB_PORT=18863
+Environment=KSM_WEB_PUBLIC_URL=https://ksm.example.com/ontology/ksm/
+Environment=KSM_WEB_KBC_PORT=18783
+Environment=KSM_CLI_PATH=/opt/ksm-web/kd-ksm-mac/dist/kd-ksm.pyz
+ExecStart=/opt/ksm-web/.venv/bin/python -B /opt/ksm-web/app.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=255
+KillMode=mixed
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
