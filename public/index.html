@@ -126,12 +126,21 @@
         <aside id="cli-inspector" class="inspect" aria-labelledby="inspect-title">
           <header class="inspect-head">
             <h2 id="inspect-title">CLI 回执</h2>
-            <button id="copy-receipt" class="button button-outline mini" type="button" hidden>复制 JSON</button>
+            <div class="button-row">
+              <button id="copy-command" class="button button-outline mini" type="button" hidden>复制命令</button>
+              <button id="copy-receipt" class="button button-outline mini" type="button" hidden>复制 JSON</button>
+            </div>
           </header>
           <div class="terminal">
             <div class="terminal-head"><span class="terminal-dot" aria-hidden="true"></span><span id="trace-state">等待运行</span><span id="trace-time"></span></div>
-            <code id="trace-command" class="terminal-command" hidden></code>
-            <pre id="trace-output" tabindex="0">执行查询、预览或提交后，在这里查看 CLI 的返回结果。</pre>
+            <div id="trace-execution" hidden>
+              <div class="terminal-context" id="trace-context" hidden>
+                <span id="trace-operator" hidden></span>
+                <span id="trace-stdin" hidden>通过标准输入传入 JSON</span>
+              </div>
+              <code id="trace-command" class="terminal-command" tabindex="0" aria-label="完整执行命令"></code>
+            </div>
+            <pre id="trace-output" tabindex="0">执行查询、预览或提交后，在这里查看 CLI 的完整命令和返回结果。</pre>
           </div>
         </aside>
       </div>

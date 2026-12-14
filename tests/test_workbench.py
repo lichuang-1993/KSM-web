@@ -1,4 +1,7 @@
 import json
+import os
+import shlex
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,6 +163,41 @@ class WorkbenchTest(unittest.TestCase):
         with self.assertRaises(HTTPError) as result:
             self.call("/api/cli", {"command": "login"})
         self.assertEqual(result.exception.code, 400)
+
+    def test_receipt_invocation_preserves_exact_process_args_session_and_working_directory(self):
+        profile = {"id": "receipt-actor", "name": "回执测试账号"}
+        source = self.gateway.state_dir / "seed"
+        write_profile(source, profile["id"], profile["name"])
+        account = self.gateway._register(profile, source)
+        self.server.audit_log = AuditLog(Path(self.scratch.name) / "log")
+        search = "报价 '版本' $测试"
+        values = {"command": "options", "kind": "flow-type", "search": search, "operator_id": account.id}
+        with patch.dict(os.environ, {"KSM_RECEIPT_PRIVATE_FIXTURE": "private-fixture-value"}):
+            with patch("gateway.subprocess.Popen", wraps=subprocess.Popen) as process:
+                trace = self.call("/api/cli", values)["trace"]
+        spawn = process.call_args
+        args = shlex.split(trace["invocation"])
+        self.assertEqual(args[:4], ["cd", str(spawn.kwargs["cwd"]), "&&", "env"])
+        self.assertEqual(args[4:6], [
+            "KD_KSM_STATE_DIR=" + str(self.gateway.accounts.session_dir(account)), "KD_KSM_HTTP_TRACE=1",
+        ])
+        self.assertEqual(args[6:], spawn.args[0])
+        self.assertIn("--search=" + search, args)
+        self.assertEqual(trace["operator"], account.public())
+        self.assertFalse(trace["uses_stdin"])
+        self.assertNotIn("private-fixture-value", trace["invocation"])
+        self.assertNotIn("KSM_RECEIPT_PRIVATE_FIXTURE", trace["invocation"])
+
+    def test_failed_process_start_does_not_claim_an_invocation(self):
+        (self.gateway.state_dir / "fixture-active").touch()
+        with patch("gateway.subprocess.Popen", side_effect=OSError):
+            with self.assertRaises(HTTPError) as rejected:
+                self.call("/api/cli", {"command": "list"})
+        self.assertEqual(rejected.exception.code, 503)
+        trace = json.load(rejected.exception)["trace"]
+        self.assertIsNone(trace["invocation"])
+        self.assertIsNone(trace["exit_code"])
+        self.assertEqual(trace["operator"]["name"], "原有授权")
 
     def test_form_metadata_uses_cli_rules_and_current_defaults(self):
         (self.gateway.state_dir / "fixture-active").touch()
@@ -366,10 +405,15 @@ class WorkbenchTest(unittest.TestCase):
         preview = self.call("/api/preview", {"action": "create", "values": CREATE})
         self.assertFalse(preview["result"]["submitted"])
         self.assertEqual(preview["result"]["subject"], CREATE["title"])
+        self.assertTrue(preview["trace"]["uses_stdin"])
+        self.assertEqual(shlex.split(preview["trace"]["invocation"])[-3:], ["create", "--input", "-"])
+        self.assertNotIn(CREATE["description"], preview["trace"]["invocation"])
         self.assertFalse((self.gateway.state_dir / "fixture-applies").exists())
         result = self.call("/api/apply", {"preview_id": preview["preview_id"]})
         self.assertTrue(result["result"]["submitted"])
         self.assertIn("--apply", result["trace"]["command"])
+        self.assertTrue(result["trace"]["uses_stdin"])
+        self.assertEqual(shlex.split(result["trace"]["invocation"])[-4:], ["create", "--input", "-", "--apply"])
         with self.assertRaises(HTTPError) as rejected:
             self.call("/api/apply", {"preview_id": preview["preview_id"]})
         self.assertEqual(rejected.exception.code, 409)

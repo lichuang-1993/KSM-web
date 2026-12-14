@@ -15,7 +15,7 @@ const state = {
     "my-feedback": {view: "submitted", page: 1, number: "", operatorId: null, revision: 0},
   },
   detail: null,
-  picker: null, optionQuery: null, preview: null, receipt: null, applying: false,
+  picker: null, optionQuery: null, preview: null, receipt: null, receiptScope: 0, applying: false,
 };
 const forms = {};
 
@@ -57,13 +57,35 @@ function notice(message = "", error = false) {
   $("notice").dataset.tone = error ? "error" : "success";
 }
 
+function renderInvocation(trace) {
+  const command = trace?.invocation || "";
+  const operator = trace?.operator;
+  $("trace-execution").hidden = !command;
+  $("trace-command").textContent = command;
+  $("trace-operator").textContent = operator ? "操作账号 · " + operatorLabel(operator, state.session.accounts) : "";
+  $("trace-operator").hidden = !operator;
+  $("trace-stdin").hidden = !trace?.uses_stdin;
+  $("trace-context").hidden = !operator && !trace?.uses_stdin;
+  $("copy-command").hidden = !command;
+}
+
+function resetReceipt(running = false) {
+  $("trace-state").textContent = running ? "运行中…" : "等待运行";
+  $("trace-time").textContent = "";
+  renderInvocation(null);
+  state.receipt = null;
+  $("copy-receipt").hidden = true;
+  $("trace-output").dataset.state = "idle";
+  $("trace-output").textContent = running ? "正在等待 CLI 返回。" : "执行查询、预览或提交后，在这里查看 CLI 的完整命令和返回结果。";
+}
+
 function receipt(response, error = false) {
   const trace = response.trace;
-  const outcome = error ? "请求失败" : trace?.exit_code === null ? "结果待核对" : "已取得结果";
+  const outcome = trace?.invocation === null ? "CLI 未启动"
+    : error ? "请求失败" : trace?.exit_code === null ? "结果待核对" : "已取得结果";
   $("trace-state").textContent = Number.isInteger(trace?.exit_code) ? `${outcome} · 退出码 ${trace.exit_code}` : outcome;
   $("trace-time").textContent = trace?.duration_ms == null ? "" : `${(trace.duration_ms / 1000).toFixed(2)} 秒`;
-  $("trace-command").hidden = !trace?.command;
-  $("trace-command").textContent = trace?.command || "";
+  renderInvocation(trace);
   state.receipt = response.result ?? (error ? {error: response.message} : null);
   $("trace-output").dataset.state = "result";
   $("trace-output").textContent = state.receipt ? JSON.stringify(state.receipt, null, 2) : "会话状态已更新。";
@@ -74,17 +96,16 @@ $("trace-output").dataset.state = "idle";
 
 function cli(path, payload, show = true) {
   if (path === "/api/cli") payload = {operator_id: defaultOperator(), ...payload};
+  const scope = state.receiptScope;
+  const showReceipt = () => show && scope === state.receiptScope;
   const job = state.cliQueue.then(async () => {
-    if (show) {
-      $("trace-state").textContent = "运行中…";
-      $("trace-time").textContent = "";
-    }
+    if (showReceipt()) resetReceipt(true);
     try {
       const response = await request(path, payload);
-      if (show) receipt(response);
+      if (showReceipt()) receipt(response);
       return response;
     } catch (error) {
-      if (show) receipt(error, true);
+      if (showReceipt()) receipt(error, true);
       if (error.status === 401) {
         try { await refreshSession(); } catch { /* 保留 CLI 错误 */ }
       }
@@ -832,7 +853,7 @@ function formQuery(form, values, show = true) {
   return cli("/api/cli", {...values, operator_id: form.operator.value}, show);
 }
 
-function loadCreateContext(form) {
+function loadCreateContext(form, show = false) {
   if (!canUseOperator(form.operator.value)) return Promise.resolve();
   const values = Object.fromEntries(CREATE_CONTEXT_KEYS.map((key) => [key, form.chosen(key)?.id || ""]));
   if (requiresService(form.chosen("close_reason"))) {
@@ -842,7 +863,7 @@ function loadCreateContext(form) {
   const key = JSON.stringify([form.operator.value, values]);
   if (form.defaultKey === key && form.defaultRequest) return form.defaultRequest;
   form.defaultKey = key;
-  form.defaultRequest = formQuery(form, {command: "create-defaults", ...values}, false).then(({result}) => {
+  form.defaultRequest = formQuery(form, {command: "create-defaults", ...values}, show).then(({result}) => {
     if (form.defaultKey !== key) return;
     form.createInfo = result;
     applyChoiceDefaults(form, ["subtype", "method", "service_type"], result.defaults);
@@ -1178,6 +1199,7 @@ function fromDetail(action) {
   form.controls.view.value = view;
   form.changed("number");
   location.hash = action;
+  route();
   lookupWorkTarget(form);
 }
 
@@ -1256,6 +1278,7 @@ async function openPreview(form) {
       if (!form.closeInfo?.can_close) throw new Error(`${form.closeInfo?.unavailable_reason || CLOSE_UNAVAILABLE}。`);
     }
     if (form.operator.value !== operatorId) throw new Error("操作账号已变化，请重新预览。");
+    if (state.page !== form.action) return;
     const values = operationValues(form);
     if (form.action === "close" && form.closeInfo?.final_step !== true) {
       throw new Error("当前选择尚未匹配到 KSM 的最终关单环节。");
@@ -1414,9 +1437,11 @@ function route() {
   $("cli-inspector").hidden = next === "authorizations";
   if (list && state.meta) renderViewTabs(list);
   if (previous !== next) {
+    state.receiptScope += 1;
+    resetReceipt();
     notice();
     if (list) loadTickets(1);
-    if (next === "create") loadCreateContext(forms.create).catch((error) => notice(error.message, true));
+    if (next === "create") loadCreateContext(forms.create, true).catch((error) => notice(error.message, true));
     if (next === "authorizations" && state.session.version !== undefined) {
       refreshSession().then(pollLogin).catch((error) => notice(error.message, true));
     }
@@ -1506,14 +1531,16 @@ $("options-form").addEventListener("submit", (event) => {
 });
 $("option-prev").addEventListener("click", () => { if (state.optionQuery) explorerPage(Math.max(1, state.optionQuery.page - 1)); });
 $("option-next").addEventListener("click", () => { if (state.optionQuery) explorerPage(state.optionQuery.page + 1); });
-$("copy-receipt").addEventListener("click", async () => {
+async function copyCliText(text, message) {
   try {
-    await navigator.clipboard.writeText(JSON.stringify(state.receipt, null, 2));
-    notice("已复制 CLI JSON 回执。");
+    await navigator.clipboard.writeText(text);
+    notice(message);
   } catch {
     notice("无法使用剪贴板，可在回执栏选取文本复制。", true);
   }
-});
+}
+$("copy-command").addEventListener("click", () => copyCliText($("trace-command").textContent, "已复制完整执行命令。"));
+$("copy-receipt").addEventListener("click", () => copyCliText(JSON.stringify(state.receipt, null, 2), "已复制 CLI JSON 回执。"));
 for (const close of document.querySelectorAll("[data-dismiss]")) {
   close.addEventListener("click", () => {
     const dialog = close.closest("dialog");

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -117,8 +118,8 @@ class Gateway:
         return [sys.executable, "-I", "-u", str(self.package), *flags, *command.args]
 
     @staticmethod
-    def _env(directory, *, trace=False):
-        return {**os.environ, "KD_KSM_STATE_DIR": str(directory), "KD_KSM_HTTP_TRACE": "1" if trace else "0"}
+    def _session_env(directory, *, trace=False):
+        return {"KD_KSM_STATE_DIR": str(directory), "KD_KSM_HTTP_TRACE": "1" if trace else "0"}
 
     def _version(self):
         version = self._startup_read("--version")
@@ -135,8 +136,8 @@ class Gateway:
 
     def _startup_read(self, command):
         try:
-            result = subprocess.run(self._argv(Command((command,))), env=self._env(self.state_dir), text=True,
-                                    capture_output=True, timeout=5, check=True)
+            result = subprocess.run(self._argv(Command((command,))), env={**os.environ, **self._session_env(self.state_dir)},
+                                    text=True, capture_output=True, timeout=5, check=True)
         except (OSError, subprocess.SubprocessError):
             return ""
         return result.stdout.strip()
@@ -232,7 +233,8 @@ class Gateway:
 
     def _run(self, command, directory, *, scan=None, expect_json=True, deadline=None):
         began = time.monotonic()
-        trace = {"command": command.display(), "exit_code": None, "duration_ms": 0}
+        trace = {"command": command.display(), "invocation": None, "uses_stdin": False,
+                 "exit_code": None, "duration_ms": 0}
         audit = CURRENT.get()
         if audit:
             audit.context["cli_command"] = command.args[0]
@@ -249,11 +251,16 @@ class Gateway:
         if deadline <= began:
             raise CliError("CLI 操作超时，请检查网络后再试。", 504, trace)
         data = command.stdin.encode("utf-8") if command.stdin is not None else None
+        argv = self._argv(command, scanning=scan is not None)
+        cwd = self.package.parent
+        overrides = self._session_env(directory, trace=audit is not None and audit.writer is not None)
+        shell_args = ("env", *(f"{key}={value}" for key, value in overrides.items()), *argv)
+        invocation = f"cd {shlex.quote(str(cwd))} && {shlex.join(shell_args)}"
         try:
-            with subprocess.Popen(self._argv(command, scanning=scan is not None),
-                                  env=self._env(directory, trace=audit is not None and audit.writer is not None),
-                                  cwd=self.package.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE) as process:
+            with subprocess.Popen(argv, env={**os.environ, **overrides}, cwd=cwd,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                trace["invocation"] = invocation
+                trace["uses_stdin"] = data is not None
                 while True:
                     try:
                         stdout, stderr = process.communicate(input=data, timeout=0.4)
@@ -297,12 +304,15 @@ class Gateway:
         audit = CURRENT.get()
         if audit:
             audit.select(account)
+        operator = account.public() if account else {"id": LEGACY_OPERATOR, "name": "原有授权"}
         try:
             trace, result = self._run(command, self.accounts.session_dir(account), expect_json=expect_json, deadline=deadline)
         except CliError as exc:
+            exc.trace["operator"] = operator
             if exc.status == 401:
                 self._set_session(account, "signed-out", "云客服会话已失效，请重新扫码授权。")
             raise
+        trace["operator"] = operator
         self._set_session(account, *READY_STATE)
         return trace, result
 
