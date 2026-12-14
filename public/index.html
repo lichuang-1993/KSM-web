@@ -112,7 +112,10 @@
         <section id="page-authorizations" class="work-view authorizations-view" aria-labelledby="authorizations-title" hidden>
           <header class="page-head">
             <h1 id="authorizations-title">授权列表</h1>
-            <button id="authorization-add" class="button button-primary" type="button" disabled>新增授权</button>
+            <div class="button-row">
+              <button id="authorization-check-all" class="button button-outline" type="button" disabled>批量检查授权</button>
+              <button id="authorization-add" class="button button-primary" type="button" disabled>新增授权</button>
+            </div>
           </header>
           <div class="panel">
             <p id="authorization-empty" class="dialog-placeholder" role="status">正在读取授权…</p>

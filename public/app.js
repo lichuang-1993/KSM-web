@@ -9,7 +9,7 @@ const SESSION_LABELS = {ready: "授权有效", "signed-out": "授权已失效", 
 const LEGACY_OPERATOR = "legacy";
 const state = {
   meta: null, page: "tickets", session: {phase: "unknown", accounts: []}, authTimer: null, cliQueue: Promise.resolve(),
-  authorizationBusy: false, sessionRevision: 0,
+  authorizationBusy: false, authorizationBatch: null, sessionRevision: 0, scanTarget: null,
   lists: {
     tickets: {view: "pending", page: 1, number: "", operatorId: null, revision: 0},
     "my-feedback": {view: "submitted", page: 1, number: "", operatorId: null, revision: 0},
@@ -160,12 +160,26 @@ function renderSessionStatus() {
     : scanning ? "等待扫码" : session.legacy ? "待授权" : "未设默认账号";
 }
 
+function listedAuthorizations(session) {
+  if (defaultOperator(session) === LEGACY_OPERATOR) {
+    return [{id: LEGACY_OPERATOR, name: "原有授权", phase: session.phase, message: session.message}];
+  }
+  return session.accounts;
+}
+
 function renderAuthorizations() {
   const session = state.session;
   const scan = session.scan;
   const scanning = scan?.phase === "scanning";
-  const busy = state.authorizationBusy;
+  const batch = state.authorizationBatch;
+  const busy = state.authorizationBusy || Boolean(batch);
   const canManage = Boolean(session.version) && !busy;
+  const target = scanning ? scan.target_operator : state.scanTarget;
+  const targetName = target ? operatorLabel(target, session.accounts) : "";
+  $("scan-title").textContent = targetName ? "重新授权 · " + targetName : "新增授权";
+  $("qr-instruction").textContent = targetName
+    ? "请由 " + targetName + " 使用云之家扫码，并在手机上确认。"
+    : "请用要授权的云之家账号扫码，并在手机上确认。";
   const create = $("authorization-add");
   create.textContent = scanning ? "查看扫码" : "新增授权";
   create.disabled = !canManage && !scanning;
@@ -177,11 +191,18 @@ function renderAuthorizations() {
   const showQr = Boolean(scanning && scan.qr_ready);
   $("qr-frame").hidden = !showQr;
   $("qr-instruction").hidden = !showQr;
-  if (showQr && !$("qr-image").hasAttribute("src")) $("qr-image").src = "./api/session/qr";
-  if (!showQr) $("qr-image").removeAttribute("src");
+  const qrImage = $("qr-image");
+  if (showQr) {
+    const source = scan.id ? "./api/session/qr?scan_id=" + encodeURIComponent(scan.id) : "./api/session/qr";
+    if (qrImage.getAttribute("src") !== source) qrImage.src = source;
+  } else {
+    qrImage.removeAttribute("src");
+  }
 
-  const legacy = defaultOperator(session) === LEGACY_OPERATOR;
-  const accounts = legacy ? [{id: LEGACY_OPERATOR, name: "原有授权", phase: session.phase, message: session.message}] : session.accounts;
+  const accounts = listedAuthorizations(session);
+  const batchButton = $("authorization-check-all");
+  batchButton.disabled = !canManage || scanning || accounts.length === 0;
+  batchButton.textContent = batch ? "检查中 " + batch.completed + "/" + batch.total : "批量检查授权";
   const list = $("authorization-list");
   const empty = $("authorization-empty");
   list.hidden = accounts.length === 0;
@@ -189,7 +210,8 @@ function renderAuthorizations() {
   empty.textContent = session.version === undefined ? "正在读取授权…"
     : session.version ? "暂无已授权用户。" : "云客服 CLI 暂不可用。";
 
-  const snapshot = JSON.stringify([accounts, session.default_operator_id, canManage]);
+  const activeTargetId = scanning ? scan.target_operator?.id : null;
+  const snapshot = JSON.stringify([accounts, session.default_operator_id, canManage, scanning, activeTargetId]);
   if (list.dataset.snapshot === snapshot) return;
   list.dataset.snapshot = snapshot;
   list.replaceChildren(...accounts.map((account) => {
@@ -205,12 +227,17 @@ function renderAuthorizations() {
 
     const actions = node("div", null, "button-row authorization-actions");
     const addAction = (label, action, disabled = false) => {
-      const control = button(label, "button button-outline mini");
+      const style = action === "renew" && account.phase === "signed-out" ? "button-primary" : "button-outline";
+      const control = button(label, "button " + style + " mini");
       control.setAttribute("aria-label", label + " " + name);
       control.disabled = !canManage || disabled;
       control.addEventListener("click", () => manageAuthorization(action, account, name));
       actions.append(control);
     };
+    const ownScan = account.id === activeTargetId;
+    if (account.id !== LEGACY_OPERATOR && (account.phase !== "ready" || ownScan)) {
+      addAction(ownScan ? "查看扫码" : "重新授权", "renew", scanning && !ownScan);
+    }
     if (!isDefault && account.id !== LEGACY_OPERATOR) addAction("设为默认处理人", "default", account.phase === "signed-out");
     addAction("检查授权", "check");
     addAction("移除授权", "logout");
@@ -222,6 +249,7 @@ function renderAuthorizations() {
 function renderSession(session) {
   const previous = state.session;
   state.session = session;
+  if (session.scan?.phase === "scanning") state.scanTarget = session.scan.target_operator || null;
   renderSessionStatus();
   renderAuthorizations();
   if (previous.scan?.phase === "scanning" && ["ready", "cancelled"].includes(session.scan?.phase)) {
@@ -288,7 +316,45 @@ async function updateSession(action, values = {}) {
   }
 }
 
+async function checkAuthorizations() {
+  const session = state.session;
+  if (state.authorizationBusy || state.authorizationBatch || session.scan?.phase === "scanning" || !session.version) return;
+  const accounts = listedAuthorizations(session);
+  if (!accounts.length) return;
+  const batch = {completed: 0, total: accounts.length};
+  const counts = {ready: 0, "signed-out": 0, error: 0};
+  const incomplete = [];
+  state.authorizationBatch = batch;
+  notice();
+  renderAuthorizations();
+  try {
+    for (const account of accounts) {
+      const name = operatorLabel(account, accounts);
+      try {
+        const updated = await updateSession("check", {operator_id: account.id});
+        const checked = account.id === LEGACY_OPERATOR ? updated : updated?.accounts.find((row) => row.id === account.id);
+        if (checked && Object.hasOwn(counts, checked.phase)) counts[checked.phase] += 1;
+        else incomplete.push(name);
+      } catch (error) {
+        incomplete.push(name + "（" + error.message + "）");
+      } finally {
+        batch.completed += 1;
+        renderAuthorizations();
+      }
+    }
+    const results = ["授权有效 " + counts.ready + " 人", "已失效 " + counts["signed-out"] + " 人"];
+    if (counts.error) results.push("连接异常 " + counts.error + " 人");
+    if (incomplete.length) results.push("未完成 " + incomplete.length + " 人（" + incomplete.join("、") + "）");
+    notice("批量检查完成。" + results.join("，") + "。", Boolean(counts.error || incomplete.length));
+  } finally {
+    state.authorizationBatch = null;
+    renderAuthorizations();
+  }
+}
+
 async function manageAuthorization(action, account, name) {
+  if (state.authorizationBatch) return;
+  if (action === "renew") return startLogin(account);
   if (action === "logout" && !window.confirm("移除 " + name + " 的云客服授权？")) return;
   try {
     const session = await updateSession(action, {operator_id: account.id});
@@ -309,14 +375,18 @@ async function manageAuthorization(action, account, name) {
   }
 }
 
-async function startLogin() {
+async function startLogin(target = null) {
+  if (state.authorizationBatch) return;
+  const active = state.session.scan?.phase === "scanning";
+  state.scanTarget = active ? state.session.scan.target_operator || null : target;
   openDialog("authorization-scan");
-  if (state.session.scan?.phase === "scanning") {
+  renderAuthorizations();
+  if (active) {
     pollLogin();
     return;
   }
   try {
-    const pending = updateSession("login");
+    const pending = updateSession("login", target ? {operator_id: target.id} : {});
     $("scan-message").textContent = "正在获取云之家二维码。";
     const session = await pending;
     if (session?.scan?.phase === "ready" && $("authorization-scan").open) {
@@ -324,6 +394,10 @@ async function startLogin() {
       notice(session.scan.message);
     }
   } catch (error) {
+    if (error.status === 409) {
+      try { await refreshSession(); } catch { /* 保留扫码错误 */ }
+      pollLogin();
+    }
     $("scan-message").textContent = error.message;
   }
 }
@@ -1386,8 +1460,9 @@ $("web-logout").addEventListener("click", async () => {
   try { await request("/api/web/logout", {}); location.reload(); }
   catch (error) { notice(error.message, true); }
 });
-$("authorization-add").addEventListener("click", startLogin);
-$("retry-scan").addEventListener("click", startLogin);
+$("authorization-check-all").addEventListener("click", checkAuthorizations);
+$("authorization-add").addEventListener("click", () => startLogin());
+$("retry-scan").addEventListener("click", () => startLogin(state.scanTarget));
 $("cancel-session").addEventListener("click", async () => {
   try { await updateSession("cancel"); }
   catch (error) { $("scan-message").textContent = error.message; }

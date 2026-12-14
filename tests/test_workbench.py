@@ -248,6 +248,80 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(result.exception.code, 404)
         self.assertEqual(self.call("/api/cli", {"command": "list"})["result"]["total"], 2)
 
+    def test_expired_account_renews_in_place_after_same_name_scanner_is_rejected(self):
+        default = {"id": "legacy-fixture", "name": "默认账号"}
+        write_profile(self.gateway.state_dir, default["id"], default["name"])
+        default_id = self.call("/api/session/check", {})["default_operator_id"]
+        target_profile = {"id": "renew-target", "name": "待续期账号"}
+        source = self.gateway.state_dir / "seed-renew-target"
+        write_profile(source, target_profile["id"], target_profile["name"])
+        target = self.gateway._register(target_profile, source)
+        cookie = self.gateway.accounts.session_dir(target) / "session.cookies"
+        cookie.unlink()
+        request = {"operator_id": target.id}
+        checked = self.call("/api/session/check", request)
+        self.assertEqual(next(row["phase"] for row in checked["accounts"] if row["id"] == target.id), "signed-out")
+        account_file = self.gateway.accounts.path.read_bytes()
+        profile = self.gateway.state_dir / "fixture-scan-profile.json"
+        profile.write_text(json.dumps({**target_profile, "id": "another-cloud-user"}), encoding="utf-8")
+
+        first = self.call("/api/session/login", request)["scan"]
+        self.assertEqual(first["target_operator"], target.public())
+        self.assertEqual(self.call("/api/session/login", request)["scan"]["id"], first["id"])
+        with self.assertRaises(HTTPError) as already_scanning:
+            self.call("/api/session/login", {})
+        self.assertEqual(already_scanning.exception.code, 409)
+        with self.assertRaises(RequestError) as other_browser:
+            self.gateway.start_login("another-browser", operator_id=target.id)
+        self.assertEqual(other_browser.exception.status, 409)
+        self.assertIsNone(self.gateway.status("another-browser")["scan"])
+        self.assertIsNone(self.gateway.qr("another-browser", scan_id=first["id"]))
+        failure = wait_for_scan(self.gateway)
+        self.assertEqual(failure["phase"], "error")
+        self.assertIn("扫码账号", failure["message"])
+        self.assertFalse(cookie.exists())
+        self.assertEqual(self.gateway.accounts.path.read_bytes(), account_file)
+
+        profile.write_text(json.dumps({**target_profile, "name": "更新后的扫码显示名"}), encoding="utf-8")
+        retry = self.call("/api/session/login", request)["scan"]
+        self.assertNotEqual(retry["id"], first["id"])
+        self.assertEqual(retry["target_operator"], target.public())
+        deadline = time.monotonic() + 4
+        qr = None
+        while time.monotonic() < deadline and not qr:
+            qr = self.gateway.qr(scan_id=retry["id"])
+            time.sleep(0.01)
+        self.assertTrue(qr and qr.startswith(b"\x89PNG"))
+        with self.assertRaises(HTTPError) as old_qr:
+            urlopen(self.origin + "/api/session/qr?scan_id=" + first["id"], timeout=2)
+        self.assertEqual(old_qr.exception.code, 404)
+        result = wait_for_scan(self.gateway)
+        self.assertEqual((result["phase"], result["operator_id"]), ("ready", target.id))
+        self.assertEqual(json.loads(cookie.read_text())["id"], target_profile["id"])
+        current = self.call("/api/session")
+        self.assertEqual(current["default_operator_id"], default_id)
+        self.assertEqual(next(row["phase"] for row in current["accounts"] if row["id"] == target.id), "ready")
+        self.assertEqual(self.gateway.accounts.path.read_bytes(), account_file)
+        self.assertEqual(json.loads((self.gateway.state_dir / "session.cookies").read_text()), default)
+        self.assertEqual(self.call("/api/cli", {"command": "list", "operator_id": target.id})["result"]["total"], 2)
+
+    def test_pending_renewal_cannot_restore_removed_account(self):
+        profile = {"id": "removed-cloud-user", "name": "待移除账号"}
+        write_profile(self.gateway.state_dir, profile["id"], profile["name"])
+        target_id = self.call("/api/session/check", {})["default_operator_id"]
+        (self.gateway.state_dir / "fixture-scan-profile.json").write_text(json.dumps(profile), encoding="utf-8")
+        self.call("/api/session/login", {"operator_id": target_id})
+        state = self.call("/api/session/logout", {"operator_id": target_id})
+        self.assertEqual(state["accounts"], [])
+        scan = wait_for_scan(self.gateway)
+        self.assertEqual(scan["phase"], "error")
+        self.assertIn("发生变更", scan["message"])
+        self.assertFalse((self.gateway.state_dir / "session.cookies").exists())
+        self.assertEqual(self.call("/api/session")["accounts"], [])
+        with self.assertRaises(HTTPError) as removed:
+            self.call("/api/session/login", {"operator_id": target_id})
+        self.assertEqual(removed.exception.code, 409)
+
     def test_legacy_session_is_recognized_without_rescanning_and_survives_restart(self):
         write_profile(self.gateway.state_dir, "legacy-fixture", "原有用户")
         checked = self.call("/api/session/check", {})

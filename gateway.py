@@ -39,6 +39,8 @@ class CliError(RequestError):
 @dataclass
 class Scan:
     directory: Path
+    target: Account | None = None
+    id: str = field(default_factory=lambda: secrets.token_urlsafe(18))
     cancel: threading.Event = field(default_factory=threading.Event)
     phase: str = "scanning"
     message: str = "正在获取云之家二维码。"
@@ -173,11 +175,14 @@ class Gateway:
                 continue
         return None
 
-    def qr(self, owner=None):
+    def qr(self, owner=None, *, scan_id=None):
         with self.lock:
             scan = self.scans.get(owner)
-            directory = scan.directory if scan and scan.phase == "scanning" and not scan.cancel.is_set() else None
-        return self._qr(directory) if directory is not None else None
+            if (not scan or scan.phase != "scanning" or scan.cancel.is_set()
+                    or scan_id is not None and scan.id != scan_id):
+                return None
+            directory = scan.directory
+        return self._qr(directory)
 
     def status(self, owner=None):
         with self.lock:
@@ -191,10 +196,12 @@ class Gateway:
                 account_phase, account_message = self.phases.get(account.id, UNKNOWN_STATE)
                 accounts.append({**account.public(), "phase": account_phase, "message": account_message})
             scan = self.scans.get(owner)
-            scan_state = ({"phase": scan.phase, "message": scan.message, "operator_id": scan.operator_id}
-                          if scan else None)
+            scan_state = ({
+                "id": scan.id, "phase": scan.phase, "message": scan.message, "operator_id": scan.operator_id,
+                "target_operator": scan.target.public() if scan.target else None,
+            } if scan else None)
         if scan_state is not None:
-            scan_state["qr_ready"] = self.qr(owner) is not None
+            scan_state["qr_ready"] = self.qr(owner, scan_id=scan_state["id"]) is not None
         return {"phase": phase, "message": message, "version": self.version, "busy": self.slot.locked(),
                 "accounts": accounts, "default_operator_id": default_id, "legacy": legacy, "scan": scan_state}
 
@@ -299,29 +306,41 @@ class Gateway:
         self._set_session(account, *READY_STATE)
         return trace, result
 
-    def _register(self, identity, source=None):
+    def _register(self, identity, source=None, *, scan=None):
         account = Account.from_identity(identity, legacy=source is None)
         if account is None:
             return None
+        target = scan.target if scan else None
+        if target and account.id != target.id:
+            raise RequestError(f"扫码账号与「{target.name}」的授权账号不一致，请由对应人员重新扫码。", 409)
         with self.lock:
+            if scan and scan.cancel.is_set():
+                return None
             old = self.accounts.items.get(account.id)
-            if old:
+            if target:
+                if old is not target:
+                    raise RequestError("目标授权已发生变更，请刷新授权列表后重新扫码。", 409)
+                account = target
+            elif old:
                 account = replace(account, legacy=old.legacy)
             if source:
                 cookies = self.accounts.session_dir(account) / "session.cookies"
                 cookies.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                 (source / "session.cookies").replace(cookies)
-            default_id = self.accounts.default_id if self.accounts.items else account.id
-            try:
-                self.accounts.save({**self.accounts.items, account.id: account}, default_id)
-            except OSError:
-                if source and old is None:
-                    cookies.unlink(missing_ok=True)
-                raise
+            if target is None:
+                default_id = self.accounts.default_id if self.accounts.items else account.id
+                try:
+                    self.accounts.save({**self.accounts.items, account.id: account}, default_id)
+                except OSError:
+                    if source and old is None:
+                        cookies.unlink(missing_ok=True)
+                    raise
             self.phases[account.id] = READY_STATE
             self._drop_previews(account)
             if account.legacy:
                 self._drop_previews(None)
+            if scan:
+                scan.operator_id = account.id
             return account
 
     def _check_account(self, account):
@@ -345,15 +364,28 @@ class Gateway:
                     audit.business_failure = str(exc)
         return {**self.status(owner), "trace": trace}
 
-    def start_login(self, owner=None):
+    def start_login(self, owner=None, *, operator_id=""):
         with self.lock:
+            target = self.accounts.items.get(operator_id) if operator_id else None
+            if operator_id and target is None:
+                raise RequestError("所选授权已被移除，请刷新授权列表。", 409)
+            audit = CURRENT.get()
+            if audit and target:
+                audit.select(target)
             scan = self.scans.get(owner)
-            if not scan or scan.phase != "scanning":
+            if scan and scan.phase == "scanning":
+                if (scan.target.id if scan.target else "") != operator_id:
+                    raise RequestError("请先完成或取消当前扫码。", 409)
+            else:
+                if target and any(item.phase == "scanning" and item.target and item.target.id == target.id
+                                  for item in self.scans.values()):
+                    raise RequestError("该账号正在重新授权，请等待当前扫码结束。", 409)
                 cutoff = time.monotonic() - 600
-                self.scans = {key: item for key, item in self.scans.items() if item.finished_at >= cutoff or item.phase == "scanning"}
-                scan = Scan(Path(tempfile.mkdtemp(prefix="scan-", dir=self.state_dir)))
-                audit = CURRENT.get()
-                worker_audit = audit.fork("扫码授权结果") if audit and audit.writer else None
+                self.scans = {key: item for key, item in self.scans.items()
+                              if item.finished_at >= cutoff or item.phase == "scanning"}
+                scan = Scan(Path(tempfile.mkdtemp(prefix="scan-", dir=self.state_dir)), target=target)
+                operation = "重新扫码授权结果" if target else "扫码授权结果"
+                worker_audit = audit.fork(operation) if audit and audit.writer else None
                 worker = threading.Thread(target=self._finish_login, args=(scan, worker_audit), daemon=True)
                 scan.thread = worker
                 self.scans[owner] = scan
@@ -362,22 +394,24 @@ class Gateway:
 
     def _finish_login(self, scan, audit=None):
         with audit_scope(audit):
+            if audit and scan.target:
+                audit.select(scan.target)
             account = None
             message = "无法保存云客服授权。"
             try:
                 _, result = self._run(Command(("login", "--json")), scan.directory, scan=scan)
                 with self.slot:
                     if not scan.cancel.is_set():
-                        if self.accounts.legacy_mode and (self.state_dir / "session.cookies").is_file():
+                        if scan.target is None and self.accounts.legacy_mode and (self.state_dir / "session.cookies").is_file():
                             try:
                                 self._check_account(None)
                             except CliError:
                                 pass
                         if not scan.cancel.is_set():
-                            account = self._register(result.get("account"), scan.directory)
+                            account = self._register(result.get("account"), scan.directory, scan=scan)
                             if account is None:
                                 message = "未能核对扫码人的云之家姓名或账号，请重新扫码。"
-            except CliError as exc:
+            except RequestError as exc:
                 message = str(exc)
             except OSError:
                 pass
@@ -385,7 +419,8 @@ class Gateway:
                 shutil.rmtree(scan.directory, ignore_errors=True)
                 with self.lock:
                     if account:
-                        scan.phase, scan.message, scan.operator_id = "ready", f"已授权 {account.name}。", account.id
+                        scan.phase = "ready"
+                        scan.message = f"{account.name} 已恢复授权。" if scan.target else f"已授权 {account.name}。"
                     elif scan.cancel.is_set():
                         scan.phase, scan.message = "cancelled", "已取消扫码。"
                     else:
@@ -401,7 +436,7 @@ class Gateway:
     def stop_login(self, owner=None):
         with self.lock:
             scan = self.scans.get(owner)
-            if scan and scan.phase == "scanning":
+            if scan and scan.phase == "scanning" and scan.operator_id is None:
                 scan.cancel.set()
                 scan.message = "正在取消扫码。"
         return self.status(owner)

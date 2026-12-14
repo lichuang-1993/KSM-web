@@ -9,7 +9,7 @@ import signal
 import stat
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from audit_log import AuditLog, RequestAudit, audit_scope
 from cli_contract import (
@@ -186,11 +186,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True}, access.logout(owner))
         if not post and path == "/api/session/qr":
             self.audit.begin()
-            image = self.server.gateway.qr(owner)
+            try:
+                values = parse_qs(urlsplit(self.path).query, keep_blank_values=True, max_num_fields=16)
+            except ValueError as exc:
+                raise RequestError("二维码请求参数有误。") from exc
+            scan_ids = values.get("scan_id", [])
+            if scan_ids and (len(scan_ids) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{24}", scan_ids[0])):
+                raise RequestError("二维码编号格式有误。")
+            image = self.server.gateway.qr(owner, scan_id=scan_ids[0] if scan_ids else None)
             if image is None:
                 raise RequestError("当前没有可用的登录二维码。", 404)
             return self._bytes(200, image, "image/png")
         data = self._json_body() if post else None
+        if path == "/api/session/login" and data is not None and "operator_id" in data:
+            self.audit.operation = "重新扫码授权"
         self.audit.begin()
         self._json(200, self._route(path, post, data, owner))
 
@@ -276,9 +285,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         elif path == "/api/apply":
             checked_keys(data, ("preview_id",))
             return gateway.apply(text(data, "preview_id", required=True), owner=owner)
-        elif path in ("/api/session/login", "/api/session/cancel"):
+        elif path == "/api/session/login":
+            checked_keys(data, ("operator_id",))
+            operator_id = text(data, "operator_id", required="operator_id" in data)
+            return gateway.start_login(owner, operator_id=operator_id)
+        elif path == "/api/session/cancel":
             checked_keys(data, ())
-            return (gateway.start_login if path == "/api/session/login" else gateway.stop_login)(owner)
+            return gateway.stop_login(owner)
         elif path in ("/api/session/check", "/api/session/logout", "/api/session/default"):
             checked_keys(data, ("operator_id",))
             commands = {"/api/session/check": gateway.check, "/api/session/logout": gateway.logout,
